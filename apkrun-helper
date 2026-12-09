@@ -1,0 +1,449 @@
+#!/bin/bash
+# ApkRun privileged helper. Run via pkexec only; every argument is validated.
+set -euo pipefail
+
+die() { echo "apkrun-helper: $*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "must be run as root (via pkexec)"
+[[ -n "${PKEXEC_UID:-}" ]] || die "must be run via pkexec"
+
+USER_NAME=$(id -nu "$PKEXEC_UID")
+USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6)
+WD_DATA="$USER_HOME/.local/share/waydroid/data"
+APKRUN_DIR="$USER_HOME/.local/share/apkrun"
+
+valid_pkg() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$ ]] || die "invalid package name: $1"; }
+
+# Only accept archives inside ApkRun's own backup directory.
+valid_archive() {
+    local real
+    real=$(realpath -m -- "$1")
+    [[ "$real" == "$APKRUN_DIR/backups/"*.tar.gz ]] || die "archive must be inside $APKRUN_DIR/backups"
+    printf '%s' "$real"
+}
+
+IMAGES_OUT=/etc/waydroid-extra/images
+OTA=https://ota.waydro.id
+
+# fetch_image KIND OTA_JSON_URL: download the newest image listed in the OTA
+# feed, check its sha256 and install KIND.img into $IMAGES_OUT.
+fetch_image() {
+    local kind=$1 ota=$2 cache=/var/cache/apkrun-images info name sha url
+    mkdir -p "$cache" "$IMAGES_OUT"
+    info=$(curl -fsSL --retry 3 "$ota" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)["response"][0]
+print(r["filename"], r["id"], r["url"])') || die "couldn't read $ota"
+    read -r name sha url <<<"$info"
+    [[ "$name" =~ ^[A-Za-z0-9._-]+\.zip$ ]] || die "unexpected image name: $name"
+    # .../files/<path>/<name>/download  ->  downloads.sourceforge.net/project/<project>/<path>/<name>
+    url=${url%/download}
+    url=${url/sourceforge.net\/projects\/waydroid\/files/downloads.sourceforge.net\/project\/waydroid}
+    echo ">> Downloading $name"
+    curl -fL --retry 5 --retry-delay 3 -C - -o "$cache/$name" "$url"
+    echo ">> Verifying $name"
+    if ! echo "$sha  $cache/$name" | sha256sum -c --quiet -; then
+        rm -f "$cache/$name"
+        die "$name failed its checksum; try again"
+    fi
+    echo ">> Unpacking $kind.img"
+    unzip -o -q "$cache/$name" "$kind.img" -d "$cache"
+    mv -f "$cache/$kind.img" "$IMAGES_OUT/$kind.img"
+    rm -rf "$cache"
+}
+
+wd_arch() { sed -n 's/^arch = //p' /var/lib/waydroid/waydroid.cfg 2>/dev/null || echo x86_64; }
+
+# The ARM translation layer Android actually uses (libndk, libhoudini or nothing).
+# Files of a removed layer can stay in the overlay, so read the active property.
+active_arm_layer() {
+    case "$(sed -n 's/^ro\.dalvik\.vm\.native\.bridge *= *//p' /var/lib/waydroid/waydroid.cfg 2>/dev/null)" in
+        libndk_translation.so) echo libndk ;;
+        libhoudini.so) echo libhoudini ;;
+    esac
+}
+
+# run_waydroid_script VERB LAYER: install/uninstall an ARM layer with the community
+# waydroid_script project. Prefer a packaged copy (AUR: waydroid-script-git);
+# otherwise fetch upstream into a root-owned cache.
+run_waydroid_script() {
+    local verb=$1 layer=$2 cache=/var/cache/apkrun/waydroid_script
+    if command -v waydroid-extras >/dev/null; then
+        waydroid-extras "$verb" "$layer"
+    elif command -v waydroid-script >/dev/null; then
+        waydroid-script "$verb" "$layer"
+    else
+        command -v git >/dev/null || die "git is needed to fetch waydroid_script; install the git package"
+        mkdir -p /var/cache/apkrun
+        if [[ -d "$cache/.git" ]]; then
+            echo ">> Updating waydroid_script"
+            git -C "$cache" pull --ff-only
+        else
+            echo ">> Fetching waydroid_script from GitHub"
+            git clone --depth 1 https://github.com/casualsnek/waydroid_script "$cache"
+        fi
+        [[ -x "$cache/venv/bin/python" ]] || python3 -m venv "$cache/venv"
+        "$cache/venv/bin/pip" install -q -r "$cache/requirements.txt"
+        "$cache/venv/bin/python" "$cache/main.py" "$verb" "$layer"
+    fi
+}
+
+# CPU cache fix. ARM apps see a fake ARM CPU through the translation layer
+# (/system/etc/cpuinfo.arm64.txt) but this computer's real x86 cache sizes in
+# /sys/devices/system/cpu/cpuN/cache. The cpuinfo library in newer LiteRT/TFLite
+# builds (FaceApp 14.1, for example) sizes a table from the fake CPU, gets 0
+# entries, then fills it from sysfs and crashes on a NULL pointer at startup.
+# Hiding the cache folders from Android makes both views agree. Android init's
+# built-in mount is used (not a shell), in post-fs-data: after init.rc enters the
+# default mount namespace and before zygote starts.
+WD_INIT_DIR=/var/lib/waydroid/overlay/system/etc/init
+CACHE_FIX_RC=$WD_INIT_DIR/apkrun-hide-cpu-cache.rc
+OLD_CACHE_FIX_RC=$WD_INIT_DIR/hide-cpu-cache.rc   # hand-installed copy from before ApkRun 1.2
+
+remove_old_cache_fix() {
+    if [[ -f "$OLD_CACHE_FIX_RC" ]] && grep -q "Hide the host CPU's cache info" "$OLD_CACHE_FIX_RC"; then
+        rm -f "$OLD_CACHE_FIX_RC"
+    fi
+}
+
+# Camera fix. Waydroid's camera HAL (the AOSP external/USB one) only takes MJPEG
+# cameras, so ApkRun feeds webcams into a v4l2loopback device as MJPEG. Two things
+# in the HAL then refuse the loopback, and both are changed in Waydroid's vendor
+# overlay (the image itself is untouched):
+#  - configureV4l2StreamLocked rejects a buffer bigger than 2 bytes per pixel, and
+#    v4l2loopback always reports 4 for MJPEG. The one "ja" doing that check is
+#    turned into a NOP; the zero-size check stays.
+#  - It asks for 4 video buffers at 30 fps; v4l2loopback has 2 by default.
+WD_VENDOR_OVERLAY=/var/lib/waydroid/overlay/vendor
+CAM_LIB=lib/camera.device@3.4-external-impl.so
+CAM_CFG=etc/external_camera_config.xml
+
+# vendor_original REL OUT: copy REL from Waydroid's unmodified vendor image. Read the
+# image itself: /var/lib/waydroid/rootfs/vendor has the overlay stacked on top, so it
+# would hand back files ApkRun already patched.
+vendor_original() {
+    local rel=$1 out=$2 img mnt rc=0
+    img="$(sed -n 's/^images_path = //p' /var/lib/waydroid/waydroid.cfg)/vendor.img"
+    [[ -f "$img" ]] || img=/var/lib/waydroid/images/vendor.img
+    [[ -f "$img" ]] || die "can't find Waydroid's vendor image"
+    rm -f "$out"
+    if command -v debugfs >/dev/null; then
+        debugfs -R "dump /$rel $out" "$img" >/dev/null 2>&1 || true
+        [[ -s "$out" ]] || die "$rel isn't in $img"
+        return
+    fi
+    mnt=$(mktemp -d)
+    mount -o ro,loop "$img" "$mnt" || { rmdir "$mnt"; die "couldn't open $img"; }
+    cp -f "$mnt/$rel" "$out" || rc=$?
+    umount "$mnt"; rmdir "$mnt"
+    (( rc == 0 )) || die "$rel isn't in Waydroid's vendor image"
+}
+
+write_camera_fix() {
+    local tmp
+    tmp=$(mktemp -d)
+    vendor_original "$CAM_LIB" "$tmp/lib.so"
+    vendor_original "$CAM_CFG" "$tmp/cfg.xml"
+    python3 -I - "$tmp/lib.so" <<'PY' || { rm -rf "$tmp"; die "this Waydroid version's camera library isn't one ApkRun knows how to fix"; }
+import re, sys
+path = sys.argv[1]
+b = bytearray(open(path, "rb").read())
+if b"V4L2 buffer size: %u looks invalid" not in b:
+    sys.exit("size check message not found")
+# add eax,eax ; test esi,esi ; je <err> ; cmp esi,eax ; ja <err>   (i386)
+hits = list(re.finditer(rb"\x01\xc0\x85\xf6\x0f\x84....\x39\xc6\x0f\x87....", b, re.S))
+if len(hits) != 1:
+    sys.exit(f"expected one size check, found {len(hits)}")
+at = hits[0].end() - 6
+b[at:at + 6] = b"\x66\x0f\x1f\x44\x00\x00"   # 6-byte NOP
+open(path, "wb").write(b)
+PY
+    sed -E -i 's/(<NumVideoBuffers count=")[0-9]+/\12/' "$tmp/cfg.xml"
+    grep -q '<NumVideoBuffers count="2"' "$tmp/cfg.xml" || { rm -rf "$tmp"; die "couldn't set NumVideoBuffers in $CAM_CFG"; }
+    install -D -m 644 "$tmp/lib.so" "$WD_VENDOR_OVERLAY/$CAM_LIB"
+    install -D -m 644 "$tmp/cfg.xml" "$WD_VENDOR_OVERLAY/$CAM_CFG"
+    if vendor_original "$HWC_LIB" "$tmp/hwc.so" && patch_hwc "$tmp/hwc.so"; then
+        install -D -m 644 "$tmp/hwc.so" "$WD_VENDOR_OVERLAY/$HWC_LIB"
+        echo ">> Display fix for camera previews added"
+    else
+        echo ">> Warning: no display fix for this Waydroid version; camera previews may restart Android's display"
+    fi
+    rm -rf "$tmp"
+}
+
+# Display fix. Waydroid's hwcomposer hands each Android layer to the desktop
+# compositor as a linux-dmabuf buffer, but only ever adds plane 0. Camera previews
+# and videos are NV12 (2 planes), so the compositor rejects the buffer, which is a
+# fatal Wayland protocol error: Waydroid's display aborts and restarts. Camera
+# previews are Android YV12, which minigbm stores as ONE plane tagged with its private
+# DRM_FORMAT_YVU420_ANDROID ('9997') that no compositor knows. The patch puts a small
+# routine (hwc-planes.s) in create_android_wl_buffer (the libhybris android_wlegl
+# path, unreachable with minigbm gralloc), called from create_dmabuf_wl_buffer right
+# after plane 0: for '9997' it adds the V and U planes and sends DRM_FORMAT_YVU420;
+# for real multi-plane buffers it adds planes 1..n-1. Only the exact build below is
+# patched; offsets are specific to it.
+HWC_LIB=lib64/hw/hwcomposer.waydroid.so
+patch_hwc() {
+    python3 -I - "$1" <<'PY'
+import hashlib, sys
+path = sys.argv[1]
+b = bytearray(open(path, "rb").read())
+if hashlib.sha256(b).hexdigest() != "3dcfbc40b2944fd02d252b06c2eddbfcfd30b926f60d52a8d75ade245c68d1d8":
+    sys.exit("unknown hwcomposer.waydroid.so build")
+# Source: ApkRun's hwc-planes.s, assembled at 0x3f120 (wl_proxy_marshal@plt 0x73750,
+# params listener 0x76788).
+cave = bytes.fromhex(
+    "534154415541564883ec08488b442440488b58084885db0f84cb000000817b74badccdab0f85be000000"
+    "817b5c39393937743c448bab840000004183fd040f87a400000041be010000004539ee0f839500000042"
+    "8b54b30c4489f1468b44b330468b4cb320e89100000041ffc6ebdb83bb840000000175708b4320d1e883"
+    "c00f83e0f04189c58b43580faf43200343304189c68b4b58ffc1d1e9410fafcd498d144e483b93900000"
+    "00773d8b530cb9010000004589f04589e9e83d0000008b4358ffc0d1e8410fafc54401f08b530cb90200"
+    "00004189c04589e9e81c00000048c7442408595631324883c408415e415d415c5b488d356e750300c348"
+    "83ec0841544c89e048c1e820504889efbe0100000031c0e8184503004883c418c3")
+delta = 0x1000                                # RX segment: file offset = vaddr - 0x1000
+hook, start, end = 0x3f0a1 - delta, 0x3f120 - delta, 0x3f2b0 - delta
+if b[hook:hook + 7] != bytes.fromhex("488d35e0760300"):
+    sys.exit("hook site differs")
+b[start:end] = cave + b"\xcc" * (end - start - len(cave))
+b[hook:hook + 7] = b"\xe8" + (0x3f120 - (0x3f0a1 + 5)).to_bytes(4, "little", signed=True) + b"\x66\x90"
+open(path, "wb").write(b)
+PY
+}
+
+write_cache_fix() {
+    local n i
+    grep -qi '^mount_overlays *= *false' /var/lib/waydroid/waydroid.cfg 2>/dev/null &&
+        echo ">> Warning: Waydroid's overlay is turned off (mount_overlays = False), so the fix won't load"
+    # One line per possible CPU; lines for CPUs this computer doesn't have just fail harmlessly.
+    n=$(find /sys/devices/system/cpu -maxdepth 1 -name 'cpu[0-9]*' | wc -l)
+    (( n < 32 )) && n=32
+    install -d -m 755 "$WD_INIT_DIR"
+    {
+        echo "# Managed by ApkRun (Preferences > Android > ARM app support). Turn it off there"
+        echo "# or delete this file, then restart Android, to undo."
+        echo "# Hides the host CPU's cache info (/sys/devices/system/cpu/cpuN/cache) from Android so"
+        echo "# ARM apps whose cpuinfo code mixes it with the translated CPU don't crash on startup."
+        echo "on post-fs-data"
+        for ((i = 0; i < n; i++)); do
+            echo "    mount tmpfs tmpfs /sys/devices/system/cpu/cpu$i/cache ro nosuid nodev noexec mode=0755"
+        done
+    } > "$CACHE_FIX_RC.tmp"
+    chmod 644 "$CACHE_FIX_RC.tmp"
+    mv -f "$CACHE_FIX_RC.tmp" "$CACHE_FIX_RC"
+    remove_old_cache_fix
+}
+
+# SourceForge's /download redirect sometimes serves an HTML page instead of the
+# file, which breaks `waydroid init`. Fetch from the direct mirror instead and
+# put the images where Waydroid picks up preinstalled ones.
+fetch_images() {
+    local arch; arch=$(wd_arch)
+    fetch_image system "$OTA/system/lineage/waydroid_$arch/${1:-VANILLA}.json"
+    fetch_image vendor "$OTA/vendor/waydroid_$arch/MAINLINE.json"
+    echo "${1:-VANILLA}" > "$IMAGES_OUT/.apkrun-variant"
+}
+
+case "${1:-}" in
+setup)
+    if ! command -v waydroid >/dev/null; then
+        echo ">> Installing waydroid package"
+        if command -v pacman >/dev/null; then
+            pacman -S --needed --noconfirm waydroid
+        elif command -v dnf >/dev/null; then
+            dnf install -y waydroid
+        else
+            die "install Waydroid with your package manager first (https://docs.waydro.id/usage/install-on-desktops), then run Set up again"
+        fi
+    fi
+    images=$(sed -n 's/^images_path = //p' /var/lib/waydroid/waydroid.cfg 2>/dev/null)
+    if [[ ! -e "${images:-/var/lib/waydroid/images}/system.img" ]]; then
+        echo ">> Downloading Android image (about 1 GB, this takes a while)"
+        if ! waydroid init; then
+            echo ">> Waydroid's downloader failed; fetching the images directly"
+            fetch_images
+            waydroid init -f
+        fi
+    else
+        echo ">> Android image already present"
+    fi
+    echo ">> Enabling waydroid-container service"
+    systemctl enable --now waydroid-container.service
+    echo ">> Setup complete"
+    ;;
+
+backup)
+    pkg="$2"; valid_pkg "$pkg"
+    dest=$(valid_archive "$3")
+    [[ -d "$WD_DATA/data/$pkg" ]] || die "no data directory for $pkg"
+    install -d -o "$PKEXEC_UID" "$(dirname "$dest")"
+    waydroid shell -- am force-stop "$pkg" >/dev/null 2>&1 || true
+    tar --numeric-owner -czf "$dest" -C "$WD_DATA/data" "$pkg"
+    chown "$PKEXEC_UID" "$dest"
+    echo ">> Backed up $pkg to $dest"
+    ;;
+
+restore)
+    pkg="$2"; valid_pkg "$pkg"
+    src=$(valid_archive "$3")
+    [[ -f "$src" ]] || die "archive not found: $src"
+    target="$WD_DATA/data/$pkg"
+    [[ -d "$target" ]] || die "$pkg is not installed in Waydroid"
+    # The app's uid can change after a reinstall, so keep the current owner.
+    owner=$(stat -c %u:%g "$target")
+    waydroid shell -- am force-stop "$pkg" >/dev/null 2>&1 || true
+    tmp=$(mktemp -d -p "$WD_DATA" apkrun-restore.XXXXXX)
+    trap 'rm -rf "$tmp"' EXIT
+    tar --numeric-owner -xzf "$src" -C "$tmp"
+    [[ -d "$tmp/$pkg" ]] || die "archive does not contain data for $pkg"
+    rm -rf "$target"
+    mv "$tmp/$pkg" "$target"
+    chown -R "$owner" "$target"
+    echo ">> Restored $pkg from $src"
+    ;;
+
+install-split)
+    # Install a split-APK bundle that ApkRun unpacked into its tmp dir.
+    src=$(realpath -e -- "$2")
+    [[ "$src" == "$APKRUN_DIR/tmp/"* && -d "$src" ]] || die "bundle dir must be inside $APKRUN_DIR/tmp"
+    shift 2
+    [[ $# -gt 0 ]] || die "no APKs given"
+    stage=$(mktemp -d -p "$WD_DATA/local/tmp" apkrun.XXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    chmod 755 "$stage"
+    inner=()
+    for name in "$@"; do
+        [[ "$name" == *.apk && "$name" != */* ]] || die "invalid APK name: $name"
+        install -m 644 "$src/$name" "$stage/$name"
+        inner+=("/data/local/tmp/$(basename "$stage")/$name")
+    done
+    waydroid shell -- pm install -r "${inner[@]}"
+    ;;
+
+obb)
+    pkg="$2"; valid_pkg "$pkg"
+    src=$(realpath -e -- "$3")
+    [[ "$src" == "$APKRUN_DIR/tmp/"* && -d "$src" ]] || die "OBB dir must be inside $APKRUN_DIR/tmp"
+    media="$WD_DATA/media/0"
+    [[ -d "$media" ]] || die "Android storage isn't ready yet; start the app once and retry"
+    target="$media/Android/obb/$pkg"
+    mkdir -p "$target"
+    cp -f "$src"/*.obb "$target/"
+    chown -R "$(stat -c %u:%g "$media")" "$media/Android/obb"
+    echo ">> Copied OBB data for $pkg"
+    ;;
+
+uninstall)
+    pkg="$2"; valid_pkg "$pkg"
+    waydroid shell -- am force-stop "$pkg" >/dev/null 2>&1 || true
+    waydroid shell -- pm uninstall "$pkg"
+    ;;
+
+fix-network)
+    # ufw drops DHCP/DNS from the container and forwarding by default.
+    # Allow that only on Waydroid's bridge interface.
+    command -v ufw >/dev/null || die "ufw isn't installed; nothing to fix"
+    ufw allow in on waydroid0
+    ufw route allow in on waydroid0
+    ufw route allow out on waydroid0
+    ufw reload
+    echo ">> Firewall now allows Waydroid traffic. Restart Android to reconnect."
+    ;;
+
+gapps)
+    # Switch Android to the image with Google Play. App data in $WD_DATA is
+    # kept, but snapshot it first in case anything goes wrong.
+    snap="$APKRUN_DIR/backups/waydroid-data-$(date +%Y-%m-%d_%H-%M-%S).tar.gz"
+    install -d -o "$PKEXEC_UID" "$APKRUN_DIR/backups"
+    echo ">> Backing up all Android app data to $snap"
+    systemctl stop waydroid-container.service
+    tar --numeric-owner -czf "$snap" -C "$(dirname "$WD_DATA")" data
+    chown "$PKEXEC_UID" "$snap"
+    echo ">> Downloading Android with Google Play (about 1.2 GB)"
+    fetch_image system "$OTA/system/lineage/waydroid_$(wd_arch)/GAPPS.json"
+    [[ -f "$IMAGES_OUT/vendor.img" ]] || \
+        fetch_image vendor "$OTA/vendor/waydroid_$(wd_arch)/MAINLINE.json"
+    echo GAPPS > "$IMAGES_OUT/.apkrun-variant"
+    waydroid init -f
+    systemctl start waydroid-container.service
+    echo ">> Google Play image installed"
+    ;;
+
+android-id)
+    # The ID Google asks for when registering an uncertified device. GMS only
+    # writes it a little while after its first boot, so wait for it.
+    for _ in $(seq 60); do
+        id=$(waydroid shell -- sh -c "sqlite3 /data/data/com.google.android.gsf/databases/gservices.db \"select value from main where name = 'android_id';\"" 2>/dev/null | tr -dc 0-9)
+        if [[ -n "$id" ]]; then
+            echo "ANDROID_ID=$id"
+            exit 0
+        fi
+        sleep 3
+    done
+    die "Google services haven't created a device ID yet; open the Play Store once and try again"
+    ;;
+
+logcat)
+    # Dump Android's log (and Waydroid's own log) to a file inside ApkRun's logs folder.
+    out=$(realpath -m -- "${2:-}")
+    [[ "$out" == "$APKRUN_DIR/logs/"*.log ]] || die "log file must be inside $APKRUN_DIR/logs"
+    install -d -o "$PKEXEC_UID" "$(dirname "$out")"
+    waydroid shell -- logcat -d -v threadtime > "$out" 2>&1 || die "couldn't read Android's log (is Android running?)"
+    chown "$PKEXEC_UID" "$out"
+    if [[ -r /var/lib/waydroid/waydroid.log ]]; then
+        cp -f /var/lib/waydroid/waydroid.log "${out%.log}-waydroid.log"
+        chown "$PKEXEC_UID" "${out%.log}-waydroid.log"
+    fi
+    echo ">> Saved Android log to $out"
+    ;;
+
+arm)
+    # ARM translation for x86 hosts: arm CALL LAYER, where CALL is install or
+    # remove and LAYER is libndk (best on AMD) or libhoudini (best on Intel).
+    # This uses the community waydroid_script project, which patches the Android
+    # system through Waydroid's overlay.
+    call="${2:-}"; layer="${3:-}"
+    [[ "$call" == install || "$call" == remove ]] || die "arm: expected install or remove"
+    [[ "$layer" == libndk || "$layer" == libhoudini ]] || die "arm: expected libndk or libhoudini"
+    [[ "$(wd_arch)" == x86* ]] || die "ARM translation is only for x86 hosts"
+    systemctl is-active --quiet waydroid-container.service || systemctl start waydroid-container.service
+    if [[ "$call" == install ]]; then
+        # Switching layers: take the active one off first so they don't fight over
+        # ro.dalvik.vm.native.bridge.
+        current=$(active_arm_layer)
+        if [[ -n "$current" && "$current" != "$layer" ]]; then
+            echo ">> Removing $current first"
+            run_waydroid_script uninstall "$current"
+        fi
+        run_waydroid_script install "$layer"
+        echo ">> Adding the CPU cache fix for ARM apps"
+        write_cache_fix
+    else
+        run_waydroid_script uninstall "$layer"
+    fi
+    echo ">> Done. Restart Android for the change to take effect."
+    ;;
+
+cpu-cache-fix)
+    # cpu-cache-fix on|off: see write_cache_fix above.
+    case "${2:-}" in
+        on)  write_cache_fix; echo ">> CPU cache fix on. Restart Android for it to take effect." ;;
+        off) rm -f "$CACHE_FIX_RC"; remove_old_cache_fix
+             echo ">> CPU cache fix off. Restart Android for it to take effect." ;;
+        *)   die "cpu-cache-fix: expected on or off" ;;
+    esac
+    ;;
+
+camera-fix)
+    # camera-fix on|off: see write_camera_fix above.
+    case "${2:-}" in
+        on)  write_camera_fix; echo ">> Webcam support for Android on. Restart Android for it to take effect." ;;
+        off) rm -f "$WD_VENDOR_OVERLAY/$CAM_LIB" "$WD_VENDOR_OVERLAY/$CAM_CFG" "$WD_VENDOR_OVERLAY/$HWC_LIB"
+             echo ">> Webcam support for Android off. Restart Android for it to take effect." ;;
+        *)   die "camera-fix: expected on or off" ;;
+    esac
+    ;;
+
+*)
+    die "usage: apkrun-helper setup | backup PKG ARCHIVE | restore PKG ARCHIVE | install-split DIR APK... | obb PKG DIR | uninstall PKG | fix-network | gapps | android-id | logcat FILE | arm install|remove libndk|libhoudini | cpu-cache-fix on|off | camera-fix on|off"
+    ;;
+esac
