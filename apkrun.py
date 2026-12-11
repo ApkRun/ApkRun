@@ -6,14 +6,17 @@ import copy
 import fcntl
 import os
 import json
+import mimetypes
 import platform
 import re
+import shlex
 import shutil
 import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -37,7 +40,7 @@ SHOT_DIR = DATA_DIR / "screenshots"
 DEBUG_CMDS = {"on": False}  # print every external command to the terminal
 WAYDROID_DATA = Path(GLib.get_user_data_dir()) / "waydroid" / "data"
 PACKAGE_EXTS = (".apk", ".xapk", ".apkm", ".apks")
-VERSION = "1.2"
+VERSION = "1.3"
 
 
 # --------------------------------------------------------------------------
@@ -77,6 +80,7 @@ DEFAULT_SETTINGS = {
     "adb_applied": {},               # last applied value of each ADB_TOGGLES entry
     "density_applied": 0,
     "webcam": "off",                 # host camera fed to Android, or "off"
+    "webcam_auto": True,             # automatic contrast and color for the webcam picture
 }
 
 # Waydroid properties documented at https://docs.waydro.id/usage/waydroid-prop-options
@@ -707,6 +711,31 @@ class Waydroid:
         return r
 
     @staticmethod
+    def adb_list_dir(serial, folder):
+        """Names in a folder of Android's shared storage, creating it if needed."""
+        r = run(["adb", "-s", serial, "shell", f"mkdir -p '{folder}' && ls -1A '{folder}'"],
+                timeout=30)
+        return set(r.stdout.splitlines()) if r.returncode == 0 else set()
+
+    @staticmethod
+    def adb_push(serial, local, remote):
+        return run(["adb", "-s", serial, "push", str(local), remote], timeout=3600)
+
+    @staticmethod
+    def adb_scan(serial, remote):
+        """Have Android's media service index a file that adb copied into shared storage.
+        Until then it stays "pending", which hides it from the gallery and file pickers."""
+        path = "/storage/emulated/0/" + remote.removeprefix("/sdcard/")
+        r = run(["adb", "-s", serial, "shell", "content call --uri content://media/external/file "
+                 "--method scan_file --arg " + shlex.quote(path)], timeout=120)
+        if r.returncode != 0 or re.search(r"Exception|Error", r.stdout + r.stderr):
+            # Older way; asynchronous, but works where the call above doesn't.
+            r = run(["adb", "-s", serial, "shell", "am broadcast -a "
+                     "android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "
+                     + shlex.quote("file://" + urllib.parse.quote(path))], timeout=60)
+        return r
+
+    @staticmethod
     def remove(pkg):
         return run(["waydroid", "app", "remove", pkg], timeout=120)
 
@@ -879,8 +908,14 @@ class Webcam:
     def fix_installed(cls):
         return all(Path(f).exists() for f in cls.FIX_FILES)
 
+    # Picture adjustment: histeq spreads the brightness over the full range for each frame
+    # (dark rooms get brighter, flat scenes get contrast) and vibrance lifts dull colors.
+    # Both are always in the chain and switched with their timeline "enable" option, so
+    # set_auto() can turn them on and off live without restarting the feed.
+    AUTO_FILTERS = ("histeq@auto", "vibrance@autocolor")
+
     @classmethod
-    def ffmpeg_cmd(cls, src, loop):
+    def ffmpeg_cmd(cls, src, loop, auto=True):
         """Webcam -> MJPEG -> loopback. Re-encoding keeps it standard JPEG (some webcams'
         own MJPEG has no Huffman tables, which Android can't decode)."""
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-f", "v4l2"]
@@ -893,9 +928,29 @@ class Webcam:
             if fits:
                 w, h = max(fits, key=lambda s: s[0] * s[1])
                 cmd += ["-video_size", f"{w}x{h}"]
-        cmd += ["-framerate", "30", "-i", src, "-vf", "format=yuvj420p",
+        on = int(bool(auto))
+        vf = (f"format=rgb24,histeq@auto=strength=0.25:antibanding=weak:enable={on},"
+              f"format=gbrp,vibrance@autocolor=intensity=0.5:enable={on},format=yuvj420p")
+        cmd += ["-framerate", "30", "-i", src, "-vf", vf,
                 "-c:v", "mjpeg", "-q:v", "4", "-f", "v4l2", loop]
         return cmd
+
+    @staticmethod
+    def auto_wanted():
+        """The "Auto adjust picture" setting, read from disk (the feed runs as its own process)."""
+        try:
+            return json.loads(SETTINGS_FILE.read_text()).get("webcam_auto", True) is not False
+        except (OSError, ValueError, AttributeError):
+            return True
+
+    @classmethod
+    def set_auto(cls, proc, on):
+        """Switch the adjustment of a running feed through ffmpeg's command prompt on stdin
+        ("C<filter> -1 enable 1" sends a command to that filter right away)."""
+        with contextlib.suppress(OSError, ValueError):
+            for name in cls.AUTO_FILTERS:
+                proc.stdin.write(f"C{name} -1 enable {int(on)}\n")
+            proc.stdin.flush()
 
     @classmethod
     def running(cls):
@@ -948,12 +1003,22 @@ class Webcam:
     def feed_main(src, loop):
         """`apkrun.py --webcam-feed SRC LOOP`: run ffmpeg while Android runs. Exits when
         Android has been stopped for ~20 s (restarts are quicker than that), or never
-        started within 3 minutes, so the webcam light doesn't stay on for nothing."""
-        proc = subprocess.Popen(Webcam.ffmpeg_cmd(src, loop))
-        started, seen, down = time.time(), False, 0
+        started within 3 minutes, so the webcam light doesn't stay on for nothing. Checks
+        the auto adjust setting every second and switches it live."""
+        auto = Webcam.auto_wanted()
+        proc = subprocess.Popen(Webcam.ffmpeg_cmd(src, loop, auto), stdin=subprocess.PIPE,
+                                text=True)
+        started, seen, down, tick = time.time(), False, 0, 0
         try:
             while proc.poll() is None:
-                time.sleep(5)
+                time.sleep(1)
+                tick += 1
+                want = Webcam.auto_wanted()
+                if want != auto:
+                    auto = want
+                    Webcam.set_auto(proc, auto)
+                if tick % 5:
+                    continue
                 if Waydroid.session_running():
                     seen, down = True, 0
                 else:
@@ -970,6 +1035,71 @@ class Webcam:
                 except subprocess.TimeoutExpired:
                     proc.kill()
         return 0
+
+
+# --------------------------------------------------------------------------
+# Importing files: copy photos, videos and anything else into Android's storage
+# --------------------------------------------------------------------------
+
+# kind -> folder on Android's shared storage. Android's media service indexes files copied
+# there right away, so photos and videos show up in the gallery's camera roll at once.
+IMPORT_FOLDERS = {"photo": "DCIM/Camera", "video": "DCIM/Camera",
+                  "audio": "Music", "file": "Download"}
+# Image types Android's gallery can show; other images (SVG, PSD, ...) go to Download.
+GALLERY_IMAGES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp",
+                  "image/heic", "image/heif", "image/avif", "image/x-adobe-dng"}
+GALLERY_APPS = ("org.lineageos.glimpse", "com.android.gallery3d",
+                "com.google.android.apps.photos")
+
+
+def import_kind(path):
+    mime = mimetypes.guess_type(path.name)[0] or ""
+    if mime in GALLERY_IMAGES or path.suffix.lower() == ".dng":
+        return "photo"
+    if mime.startswith("video/"):
+        return "video"
+    if mime.startswith("audio/"):
+        return "audio"
+    return "file"
+
+
+def import_paths(paths):
+    """The files to import: the given files, plus everything inside given folders."""
+    out = []
+    for p in paths:
+        if p.is_dir():
+            out += sorted(f for f in p.rglob("*")
+                          if f.is_file() and not any(part.startswith(".")
+                                                     for part in f.relative_to(p).parts))
+        elif p.is_file():
+            out.append(p)
+    return out
+
+
+def android_name(name, taken):
+    """A file name that is safe on Android's storage and not already used in the folder,
+    so an import never overwrites anything: photo.jpg, photo (1).jpg, photo (2).jpg..."""
+    name = re.sub(r'[\x00-\x1f"*:<>?\\|]', "_", name).strip() or "file"
+    stem, ext = Path(name).stem, Path(name).suffix
+    candidate, n = name, 1
+    while candidate in taken:
+        candidate, n = f"{stem} ({n}){ext}", n + 1
+    return candidate
+
+
+def import_summary(counts):
+    """'2 photos and 1 video to the camera roll, 1 file to Downloads'."""
+    def many(n, word):
+        return f"{n} {word}{'' if n == 1 else 's'}"
+    parts = []
+    media = [many(counts[k], k) for k in ("photo", "video") if counts[k]]
+    if media:
+        parts.append(" and ".join(media) + " to the camera roll")
+    if counts["audio"]:
+        parts.append(many(counts["audio"], "song") + " to Music")
+    if counts["file"]:
+        parts.append(many(counts["file"], "file") + " to Downloads")
+    return ", ".join(parts)
 
 
 # --------------------------------------------------------------------------
@@ -1484,6 +1614,10 @@ class PreferencesDialog(Adw.PreferencesDialog):
                 threading.Thread(target=Webcam.stop, daemon=True).start()
         combo.connect("notify::selected", changed)
         group.add(combo)
+        group.add(self._switch("Auto adjust picture",
+                               "Evens out brightness, contrast and color as the light changes. "
+                               "Switches right away, even while an app is using the camera.",
+                               "webcam_auto"))
         group.add(self._root_fix_row(
             "Android camera support",
             "Needed once. Android's camera service only accepts some cameras and refuses "
@@ -1539,6 +1673,7 @@ class MainWindow(Adw.ApplicationWindow):
         header.pack_start(self.spinner)
 
         main_menu = Gio.Menu()
+        main_menu.append("Import photos and files…", "win.import-files")
         main_menu.append("Show full Android screen", "win.full-ui")
         main_menu.append("Stop Android", "win.stop")
         main_menu.append("Open app data folder", "win.data-folder")
@@ -1577,7 +1712,9 @@ class MainWindow(Adw.ApplicationWindow):
             icon_name="folder-download-symbolic",
             title="Drop an app file here",
             description="APK, XAPK, APKM or APKS. Or press “Open APK”. Each app runs in its own window, "
-                        "and its data is kept between runs.",
+                        "and its data is kept between runs.\n\nDrop photos, videos or other files "
+                        "here, or use “Import photos and files” in the menu, to copy them into "
+                        "Android.",
         )
         self.stack.add_named(empty, "empty")
 
@@ -1619,6 +1756,7 @@ class MainWindow(Adw.ApplicationWindow):
             ("preferences", self.show_preferences, None), ("about", self.show_about, None),
             ("shortcuts", self.show_shortcuts, None),
             ("open-apk", lambda: self.on_open(None), None),
+            ("import-files", self.on_import, None), ("open-gallery", self.open_gallery, None),
             ("toggle-log", self.toggle_log, None),
             # developer tools
             ("force-stop", self.force_stop, "s"), ("clear-data", self.clear_data, "s"),
@@ -2106,12 +2244,102 @@ class MainWindow(Adw.ApplicationWindow):
     def on_drop(self, _target, value, _x, _y):
         paths = [Path(f.get_path()) for f in value.get_files() if f.get_path()]
         apks = [p for p in paths if p.suffix.lower() in PACKAGE_EXTS]
-        if not apks:
-            self.toast("That isn't an APK, XAPK, APKM or APKS file")
-            return False
+        if not apks:  # photos, videos, folders, anything else: copy them into Android
+            self.import_files(paths)
+            return bool(paths)
         for p in apks[:1]:
             self.install_apk(p)
         return True
+
+    # ---- importing photos, videos and files ---------------------------
+
+    def on_import(self):
+        anything = Gtk.FileFilter(name="All files")
+        anything.add_pattern("*")
+        media = Gtk.FileFilter(name="Photos and videos")
+        media.add_mime_type("image/*")
+        media.add_mime_type("video/*")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(anything)
+        filters.append(media)
+        dialog = Gtk.FileDialog(title="Import into Android", accept_label="Import",
+                                filters=filters, default_filter=anything)
+
+        def done(d, res):
+            try:
+                files = d.open_multiple_finish(res)
+            except GLib.Error:
+                return
+            paths = [Path(files.get_item(i).get_path()) for i in range(files.get_n_items())
+                     if files.get_item(i).get_path()]
+            if paths:
+                self.import_files(paths)
+        dialog.open_multiple(self, None, done)
+
+    def import_files(self, paths):
+        """Copy files into Android: photos and videos to the camera roll (DCIM/Camera),
+        audio to Music, everything else to Download. Never overwrites a file there."""
+        files = import_paths(paths)
+        if not files:
+            self.toast("Nothing to import")
+            return
+
+        def job():
+            if not self.ready_android():
+                return
+            serial = Waydroid.adb_serial()
+            if not serial:
+                self.log("Importing uses adb. " + Waydroid.adb_problem)
+                self.toast("Couldn't import; see the log")
+                return
+            counts = dict.fromkeys(IMPORT_FOLDERS, 0)
+            taken, failed = {}, 0
+            with Waydroid.kept_awake():  # Android freezes without a visible window; adb would hang
+                for path in files:
+                    kind = import_kind(path)
+                    folder = "/sdcard/" + IMPORT_FOLDERS[kind]
+                    if folder not in taken:
+                        taken[folder] = Waydroid.adb_list_dir(serial, folder)
+                    name = android_name(path.name, taken[folder])
+                    remote = f"{folder}/{name}"
+                    r = Waydroid.adb_push(serial, path, remote)
+                    if r.returncode == 0:
+                        taken[folder].add(name)
+                        counts[kind] += 1
+                        Waydroid.adb_scan(serial, remote)
+                        self.log(f"{path.name} → {IMPORT_FOLDERS[kind]}/{name}")
+                    else:
+                        failed += 1
+                        self.log(f"Couldn't import {path.name}: {(r.stderr or r.stdout).strip()}")
+                self.gallery_pkg = None
+                if counts["photo"] or counts["video"]:
+                    listed = {line.strip() for line in run(
+                        ["adb", "-s", serial, "shell", "pm", "list", "packages"],
+                        timeout=30).stdout.splitlines()}
+                    self.gallery_pkg = next((g for g in GALLERY_APPS
+                                             if f"package:{g}" in listed), None)
+            summary = import_summary(counts)
+            if failed:
+                msg = (f"Added {summary}; " if summary else "") + \
+                      f"{failed} couldn't be imported (see the log)"
+            else:
+                msg = f"Added {summary}"
+            self.log(msg)
+
+            def show():
+                toast = Adw.Toast(title=msg, timeout=6)
+                if self.gallery_pkg:
+                    toast.set_button_label("Open Gallery")
+                    toast.set_action_name("win.open-gallery")
+                self.toasts.add_toast(toast)
+            GLib.idle_add(show)
+
+        count = len(files)
+        self.in_background(f"Importing {count} file{'' if count == 1 else 's'} into Android", job)
+
+    def open_gallery(self):
+        if getattr(self, "gallery_pkg", None):
+            self.launch(self.gallery_pkg)
 
     def dev_flags(self):
         """Extra `adb install` flags from the developer settings (only in developer mode)."""
@@ -2368,8 +2596,20 @@ class MainWindow(Adw.ApplicationWindow):
                                 application_icon=APP_ID,
                                 comments="Run Android apps in their own windows with Waydroid, "
                                          "and keep their data between runs.",
-                                release_notes_version="1.2",
+                                release_notes_version="1.3",
                                 release_notes=(
+                                    "<ul>"
+                                    "<li>Import: pick photos, videos or any other files (or "
+                                    "drop them on the window) and they're copied into Android. "
+                                    "Photos and videos land in the gallery's camera roll, music "
+                                    "in Music, everything else in Downloads.</li>"
+                                    "<li>Webcam picture adjusts itself: automatic contrast and "
+                                    "color as the light changes, with a switch in Preferences "
+                                    "that works live.</li>"
+                                    "<li>Setting up Waydroid works on Fedora, and skips "
+                                    "installing when Waydroid is already there.</li>"
+                                    "</ul>"
+                                    "<p>1.2</p>"
                                     "<ul>"
                                     "<li>Fixes ARM apps that crash right after opening (FaceApp "
                                     "14, for example) by hiding the host CPU's cache details from "
@@ -2391,7 +2631,8 @@ class MainWindow(Adw.ApplicationWindow):
     def show_shortcuts(self):
         dialog = Adw.AlertDialog(
             heading="Keyboard shortcuts",
-            body="Ctrl+O\tOpen an APK\nCtrl+,\tPreferences\nCtrl+L\tShow or hide the log\n"
+            body="Ctrl+O\tOpen an APK\nCtrl+I\tImport photos, videos and files\n"
+                 "Ctrl+,\tPreferences\nCtrl+L\tShow or hide the log\n"
                  "Ctrl+Q\tQuit")
         dialog.add_response("close", "Close")
         dialog.present(self)
@@ -2593,6 +2834,7 @@ class ApkRunApp(Adw.Application):
         quit_action.connect("activate", lambda *_: self.quit())
         self.add_action(quit_action)
         for action, accel in (("app.quit", "<Control>q"), ("win.open-apk", "<Control>o"),
+                              ("win.import-files", "<Control>i"),
                               ("win.preferences", "<Control>comma"),
                               ("win.toggle-log", "<Control>l")):
             self.set_accels_for_action(action, [accel])
